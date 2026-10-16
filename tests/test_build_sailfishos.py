@@ -60,6 +60,163 @@ class BuildSailfishOsTests(unittest.TestCase):
         self.assertEqual(args.snapshot_package, ["qtmozembed-qt5-devel"])
         self.assertTrue(args.quiet)
 
+    def test_spec_selection_requires_explicit_candidate_when_ambiguous(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            project = self.make_project(Path(temporary))
+            (project / "rpm" / "other.spec").write_text("Name: other\n", encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, "Multiple RPM specs.*example.spec.*other.spec"):
+                build_sailfishos.resolve_spec(project, None)
+            self.assertEqual(build_sailfishos.resolve_spec(project, "other.spec").name, "other.spec")
+
+    def test_snapshot_recipe_detects_rpm_hash_changes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = self.make_project(root)
+            rpms = root / "rpms"
+            rpms.mkdir()
+            rpm = rpms / "dependency-1-1.aarch64.rpm"
+            rpm.write_bytes(b"one")
+            recipe = build_sailfishos.snapshot_recipe(project, [], [], [rpms])
+            sdk = root / "sdk" / "sdk-chroot"
+            with mock.patch.dict(build_sailfishos.os.environ, {"XDG_CACHE_HOME": str(root / "cache")}):
+                build_sailfishos.write_snapshot_recipe(sdk, "aarch64-example", recipe)
+            rpm.write_bytes(b"two")
+            changed = build_sailfishos.snapshot_recipe(project, [], [], [rpms])
+            with mock.patch.dict(build_sailfishos.os.environ, {"XDG_CACHE_HOME": str(root / "cache")}):
+                with self.assertRaisesRegex(SystemExit, "inputs changed"):
+                    build_sailfishos.check_snapshot_recipe(sdk, "aarch64-example", changed, False)
+                self.assertTrue(build_sailfishos.check_snapshot_recipe(sdk, "aarch64-example", changed, True))
+
+    def test_snapshot_recipe_is_shared_by_sdk_target_across_projects(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            first = self.make_project(root / "first")
+            second = self.make_project(root / "second")
+            sdk = root / "sdk" / "sdk-chroot"
+            rpm_one = root / "one.rpm"
+            rpm_two = root / "two.rpm"
+            rpm_one.write_bytes(b"one")
+            rpm_two.write_bytes(b"two")
+            recipe_one = build_sailfishos.snapshot_recipe(first, [], [], {root: [rpm_one]})
+            recipe_two = build_sailfishos.snapshot_recipe(second, [], [], {root: [rpm_two]})
+            with mock.patch.dict(build_sailfishos.os.environ, {"XDG_CACHE_HOME": str(root / "cache")}):
+                build_sailfishos.write_snapshot_recipe(sdk, "aarch64-shared", recipe_one)
+                with self.assertRaisesRegex(SystemExit, "inputs changed"):
+                    build_sailfishos.check_snapshot_recipe(sdk, "aarch64-shared", recipe_two, False)
+
+    def test_snapshot_unknown_and_pending_recipes_require_explicit_recovery(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sdk = root / "sdk-chroot"
+            recipe = {"packages": [], "repositories": [], "rpms": []}
+            with mock.patch.dict(build_sailfishos.os.environ, {"XDG_CACHE_HOME": str(root / "cache")}):
+                self.assertFalse(build_sailfishos.check_snapshot_recipe(sdk, "aarch64-project", recipe, False))
+                with self.assertRaisesRegex(SystemExit, "no recorded input recipe"):
+                    build_sailfishos.check_snapshot_recipe(sdk, "aarch64-project", recipe, False,
+                                                          managed_snapshot_exists=True)
+                build_sailfishos.write_snapshot_recipe(sdk, "aarch64-project", {"pending": True, "recipe": recipe})
+                with self.assertRaisesRegex(SystemExit, "--resume-snapshot"):
+                    build_sailfishos.check_snapshot_recipe(sdk, "aarch64-project", recipe, False)
+                self.assertTrue(build_sailfishos.check_snapshot_recipe(sdk, "aarch64-project", recipe, True))
+
+    def test_explicit_resume_requires_same_recipe_and_existing_snapshot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sdk = root / "sdk-chroot"
+            recipe = {"packages": [], "repositories": [], "rpms": []}
+            with mock.patch.dict(build_sailfishos.os.environ, {"XDG_CACHE_HOME": str(root / "cache")}):
+                with self.assertRaisesRegex(SystemExit, "no recorded input recipe"):
+                    build_sailfishos.check_snapshot_recipe(sdk, "aarch64-project", recipe, False,
+                                                          managed_snapshot_exists=True, resume=True)
+                build_sailfishos.write_snapshot_recipe(sdk, "aarch64-project", {"pending": True, "recipe": recipe})
+                self.assertFalse(build_sailfishos.check_snapshot_recipe(
+                    sdk, "aarch64-project", recipe, False, managed_snapshot_exists=True, resume=True))
+                with self.assertRaisesRegex(SystemExit, "missing"):
+                    build_sailfishos.check_snapshot_recipe(sdk, "aarch64-project", recipe, False, resume=True)
+                with self.assertRaisesRegex(SystemExit, "inputs changed"):
+                    build_sailfishos.check_snapshot_recipe(
+                        sdk, "aarch64-project", {**recipe, "packages": ["changed"]}, False,
+                        managed_snapshot_exists=True, resume=True)
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            build_sailfishos.parse_args(["--reset-snapshot", "--resume-snapshot"])
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            build_sailfishos.parse_args(["--backend", "docker", "--resume-snapshot"])
+
+    def test_relative_spec_is_resolved_against_project_not_cwd(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = self.make_project(Path(directory))
+            self.assertEqual(build_sailfishos.resolve_spec(project, "rpm/example.spec"),
+                             project / "rpm/example.spec")
+            with self.assertRaisesRegex(SystemExit, "Unknown RPM spec"):
+                build_sailfishos.resolve_spec(project, "../elsewhere/example.spec")
+
+    def test_metadata_preserves_captured_source_and_hashes_artifacts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rpm = root / "example.rpm"
+            rpm.write_bytes(b"artifact")
+            captured = {"commit": "initial", "dirty": True, "dirty_fingerprint": "captured",
+                        "spec": "rpm/example.spec", "base_metadata": {"aarch64": {"release": "live"}}}
+            with mock.patch.object(build_sailfishos, "source_provenance", side_effect=AssertionError("must use captured source")):
+                build_sailfishos.write_build_metadata(
+                    root, context=build_sailfishos.BuildContext("local", "live", None, None, "/sdk"),
+                    builds=[{"target": "aarch64-project", "base_target": "aarch64", "rpms": [rpm]}],
+                    debug_build=False, artifacts_dir=root, status="success",
+                    started_at=build_sailfishos.datetime.now(build_sailfishos.timezone.utc),
+                    provenance=captured, snapshot_inputs={"packages": ["dep"]})
+            result = json.loads(build_sailfishos.build_metadata_path(root).read_text())
+            self.assertEqual(result["provenance"]["commit"], "initial")
+            self.assertEqual(result["artifact_checksums"][str(rpm)], build_sailfishos.file_sha256(rpm))
+            self.assertEqual(result["sdk_base_inputs"]["base_metadata"], captured["base_metadata"])
+            self.assertEqual(result["sdk_base_inputs"]["recipe"], {"packages": ["dep"]})
+
+    def test_snapshot_recipe_forced_reset_even_when_inputs_match(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = self.make_project(root)
+            sdk = root / "sdk" / "sdk-chroot"
+            recipe = build_sailfishos.snapshot_recipe(project, [], [], {})
+            with mock.patch.dict(build_sailfishos.os.environ, {"XDG_CACHE_HOME": str(root / "cache")}):
+                build_sailfishos.write_snapshot_recipe(sdk, "aarch64-example", recipe)
+                self.assertFalse(build_sailfishos.check_snapshot_recipe(sdk, "aarch64-example", recipe, False))
+                self.assertTrue(build_sailfishos.check_snapshot_recipe(sdk, "aarch64-example", recipe, True))
+
+    def test_source_provenance_tracks_dirty_content_and_unknown_git(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            project = Path(temporary)
+            subprocess.run(["git", "init", str(project)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(project), "config", "user.email", "test@example.invalid"], check=True)
+            subprocess.run(["git", "-C", str(project), "config", "user.name", "Test"], check=True)
+            tracked = project / "source.txt"
+            tracked.write_text("one", encoding="utf-8")
+            subprocess.run(["git", "-C", str(project), "add", "source.txt"], check=True)
+            subprocess.run(["git", "-C", str(project), "commit", "-m", "initial"], check=True, capture_output=True)
+            clean = build_sailfishos.source_provenance(project)
+            tracked.write_text("two", encoding="utf-8")
+            dirty = build_sailfishos.source_provenance(project)
+            self.assertTrue(dirty["dirty"])
+            self.assertNotEqual(clean["dirty_fingerprint"], dirty["dirty_fingerprint"])
+            tracked.write_text("three", encoding="utf-8")
+            self.assertNotEqual(dirty["dirty_fingerprint"],
+                                build_sailfishos.source_provenance(project)["dirty_fingerprint"])
+            with mock.patch.object(build_sailfishos.subprocess, "run", side_effect=OSError("git unavailable")):
+                unknown = build_sailfishos.source_provenance(project)
+            self.assertIsNone(unknown["dirty"])
+            self.assertIsNone(unknown["dirty_fingerprint"])
+
+    def test_refresh_preserves_exact_base_and_snapshot_targets(self):
+        sdk = Path("/sdk/sdk-chroot")
+        for target in ("aarch64", "aarch64.default", "aarch64-project",
+                       "aarch64-project.default.default"):
+            with self.subTest(target=target), mock.patch.object(
+                    build_sailfishos, "local_sdk_command", side_effect=lambda sdk, command: command):
+                self.assertEqual(build_sailfishos.sdk_refresh_target(sdk, target), target)
+                self.assertEqual(build_sailfishos.sdk_refresh_command(sdk, target),
+                                 ["sb2", "-t", target, "-m", "sdk-install", "-R", "zypper", "ref"])
+        for target in ("", "../aarch64", "aarch64; true", "--help"):
+            with self.subTest(target=target), self.assertRaises(ValueError):
+                build_sailfishos.sdk_refresh_target(sdk, target)
+
     def test_default_local_sdk_uses_first_executable_candidate(self):
         primary = Path("/srv/mer/sdks/sfossdk/sdk-chroot")
         alternate = Path("/srv/sfos/sdks/sdk/sdk-chroot")
@@ -407,6 +564,7 @@ class BuildSailfishOsTests(unittest.TestCase):
                         )
                     ],
                     snapshot_packages=["qtmozembed-qt5-devel"],
+                    spec=project / "rpm" / "example.spec",
                 )
 
         command = run.call_args.args[0]
@@ -418,9 +576,26 @@ class BuildSailfishOsTests(unittest.TestCase):
         self.assertIn("sdk-manage target snapshot --reset=outdated", command_text)
         self.assertIn('if [ "$TARGET" != "$BASE_TARGET" ]; then', command_text)
         self.assertIn('mb2_args=( -t "$TARGET" )', command_text)
+        self.assertIn('mb2_args+=( -s "$SPEC" )', command_text)
+        self.assertIn("SPEC=rpm/example.spec", command)
         self.assertIn('mb2_args+=( --no-snapshot=force )', command_text)
         self.assertNotIn("SNAPSHOT_ROOT=", command_text)
         self.assertNotIn('sb2 -t "$BASE_TARGET"', command_text)
+
+    def test_docker_build_wrapper_propagates_selected_spec(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            project = self.make_project(Path(temporary))
+            with mock.patch.object(build_sailfishos, "run") as run:
+                build_sailfishos.build_arch(
+                    project,
+                    "5.3.0.10",
+                    "aarch64",
+                    spec=project / "rpm" / "example.spec",
+                )
+            command = run.call_args.args[0]
+            command_text = " ".join(command)
+            self.assertIn("SPEC=rpm/example.spec", command)
+            self.assertIn('mb2_args+=( -s "$SPEC" )', command_text)
 
     def test_local_build_normalizes_nested_default_target(self):
         with tempfile.TemporaryDirectory() as temporary:

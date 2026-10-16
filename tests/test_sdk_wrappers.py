@@ -73,11 +73,15 @@ Path('RPMS/example.rpm').write_text('test artifact')
                 with patch.object(helper, 'host_user', return_value='wrapper-test'), \
                      patch.object(helper, 'local_sdk_project_mount_root', return_value=root), \
                      patch.object(helper, 'run') as run:
-                    helper.build_local_sdk_arch(project, sdk, 'live', 'aarch64', 'aarch64', target)
+                    helper.build_local_sdk_arch(
+                        project, sdk, 'live', 'aarch64', 'aarch64', target,
+                        spec=project / 'rpm' / 'example.spec',
+                    )
                 command = run.call_args.args[0]
                 result = self.execute_wrapper(command, root)
                 self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
                 expected = ['-t', target]
+                expected.extend(['-s', 'rpm/example.spec'])
                 if target != 'aarch64':
                     expected.append('--no-snapshot=force')
                 expected.extend(['--no-vcs-apply', 'build', '--prepare'])
@@ -89,6 +93,48 @@ Path('RPMS/example.rpm').write_text('test artifact')
                 result = self.execute_wrapper(broken, root)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('SNAPSHOT_ROOT', result.stderr)
+
+    def test_failed_build_preserves_recipe_only_after_preparation(self):
+        for phase in ("prepare", "build", "resume"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                project = root / "project"
+                (project / "rpm").mkdir(parents=True)
+                (project / "rpm" / "example.spec").write_text("Name: example\n")
+                sdk = self.fake_sdk(root)
+                self.write_executable(root / "bin" / "sdk-manage",
+                                      "#!/bin/sh\nexit " + ("11" if phase in ("prepare", "resume") else "0") + "\n")
+                self.write_executable(root / "bin" / "mb2", "#!/bin/sh\nexit 7\n")
+                recipe = {"packages": [], "repositories": [], "rpms": []}
+                with patch.dict(os.environ, {"XDG_CACHE_HOME": str(root / "cache")}):
+                    if phase == "resume":
+                        (helper.local_sdk_targets_dir(sdk) / "aarch64-example").mkdir(parents=True)
+                        helper.write_snapshot_recipe(sdk, "aarch64-example", {"pending": True, "recipe": recipe})
+                    with self.assertRaises(RuntimeError):
+                        with helper.snapshot_preparation(project, sdk, "aarch64-example", recipe, False,
+                                                         resume=phase == "resume") as (reset, marker):
+                            self.assertFalse(reset)
+                            with patch.object(helper, "host_user", return_value="wrapper-test"), \
+                                 patch.object(helper, "local_sdk_project_mount_root", return_value=root), \
+                                 patch.object(helper, "run") as run:
+                                helper.build_local_sdk_arch(
+                                    project, sdk, "live", "aarch64", "aarch64", "aarch64-example",
+                                    spec=project / "rpm" / "example.spec", preparation_marker=marker,
+                                    resume_snapshot=phase == "resume")
+                            result = self.execute_wrapper(run.call_args.args[0], root)
+                            self.assertEqual(result.returncode, 11 if phase == "prepare" else 7,
+                                             result.stderr + result.stdout)
+                            self.assertEqual(marker.is_file(), phase != "prepare")
+                            raise RuntimeError("simulated command failure")
+                    self.assertFalse(marker.exists())
+                    if phase == "prepare":
+                        with self.assertRaisesRegex(SystemExit, "--resume-snapshot"):
+                            helper.check_snapshot_recipe(sdk, "aarch64-example", recipe, False)
+                    else:
+                        self.assertFalse(helper.check_snapshot_recipe(sdk, "aarch64-example", recipe, False))
+                        changed = {**recipe, "packages": ["other-package"]}
+                        with self.assertRaisesRegex(SystemExit, "inputs changed"):
+                            helper.check_snapshot_recipe(sdk, "aarch64-example", changed, False)
 
     def test_refresh_mounts_only_registry_inside_sdk_and_keeps_sb2_mode(self):
         with tempfile.TemporaryDirectory() as directory:

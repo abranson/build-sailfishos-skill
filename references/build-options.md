@@ -137,3 +137,30 @@ offline-friendly iteration and `never` when the image must already exist.
 - The full last build log is
   `.mb2/build-sailfishos-skill-last.log`. Missing `BuildRequires` failures also
   trigger target-side provider diagnostics.
+
+## Spec selection, snapshot recipes and provenance
+
+Pass `--spec rpm/example.spec` (`spec_path` through MCP) for repositories with
+multiple specs. Preflight returns the selected spec and snapshot input checks.
+`--reset-snapshot` (`reset_snapshot` through MCP) deliberately resets only the
+managed project snapshot through `sdk-manage`, then reapplies declared inputs.
+It requires project isolation and cannot be used for Docker builds.
+
+Recipes are shared per SDK and target in the host cache. Changed package or
+repository inputs, changed local RPM hashes, and existing snapshots with no
+recipe require an explicit reset. Interrupted preparation leaves a pending recipe
+requiring explicit recovery before reuse. Once reset and custom inputs finish,
+mb2 dependency, compilation or test failures retain the prepared recipe so the
+same inputs can be retried without resetting. For an existing pending record,
+`--resume-snapshot` (`resume_snapshot` through MCP) explicitly reruns preparation
+without resetting. It requires an existing target with exactly the same recorded
+recipe; missing/unknown/different recipes remain rejected. It cannot be combined
+with reset. This recovery preserves the current filesystem rather than proving
+an interrupted preparation was complete. Reuse the project's stable snapshot key.
+
+Completion metadata schema 3 includes source commit and dirty fingerprint captured
+before the build, selected spec, SDK/base metadata, dependency recipe, and RPM
+SHA-256 checksums. The fingerprint records working-tree inputs; it does not claim
+that external repository package resolution is immutable or that source files
+cannot be edited during a running build. Git identity is unknown outside a Git
+checkout. Runtime tests and rpmlint results remain separate from build success.

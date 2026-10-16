@@ -27,6 +27,10 @@ The helper script can:
   `.default.default` snapshot chains
 - restore declared snapshot repositories, packages, local RPMs, and
   BuildRequires after the base target changes and invalidates a snapshot
+- select an explicit RPM spec with `--spec`; ambiguous projects fail with
+  candidate names
+- persist snapshot input recipes, including local RPM SHA-256 hashes, and
+  require `--reset-snapshot` before changed inputs are reapplied
 - archive RPMs under `RPMS/<release>/<arch>/<release|debug>/`
 - keep direct builds quiet while retaining the complete project build log
 - generate debug packages when `--debug` is used
@@ -48,6 +52,17 @@ Invoke the skill in Codex with:
 ```text
 $build-sailfishos
 ```
+
+For projects with more than one spec, select one explicitly with
+`--spec rpm/harbour-example.spec`. Managed local SDK snapshots record their
+repository, package, and local RPM inputs. If those inputs change, rerun with
+`--reset-snapshot` so `sdk-manage` resets the isolated snapshot before inputs
+are reapplied. Existing snapshots without a recorded recipe also require this
+explicit reset. Failed preparation leaves a pending recipe; use an explicit
+`--resume-snapshot` with identical inputs to retry without resetting, or reset
+for a clean preparation. Build failures after preparation retain the completed
+recipe. Recipe state is shared per SDK and target across checkouts.
+Preflight reports whether a reset is needed without changing the snapshot.
 
 ## Support
 

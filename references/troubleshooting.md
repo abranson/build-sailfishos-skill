@@ -29,16 +29,20 @@ in last-build JSON and appended to the full build log, including with `--quiet`.
 Local diagnostics query the selected working snapshot, including its custom inputs.
 A failed diagnostic lookup does not replace the original build failure.
 
-Refresh stale metadata in the selected working snapshot with the asynchronous
+Refresh stale metadata in the intended target with the asynchronous
 `sailfish_sdk_refresh_metadata` tool. Without MCP:
 
 ```bash
 python3 <skill-dir>/scripts/build_sailfishos.py --refresh-metadata \
-  --backend local --target aarch64-project.default --quiet
+  --backend local --target aarch64-project --quiet
 ```
 
-This uses the same SDK wrapper as MCP. It does not create a missing target;
-preflight/build the project first. Use `--force-refresh` only when necessary.
+Refresh honors the exact target name: `aarch64` refreshes the parent target;
+`aarch64.default` and `aarch64-project` refresh those specific snapshots. For a
+stale parent index, refresh the parent explicitly rather than resetting a project
+snapshot, which would restore the stale index. Refresh an existing working
+snapshot explicitly if its own cache also needs updating. This uses the same SDK
+wrapper as MCP and never creates a missing target or installs base packages. Use `--force-refresh` only when necessary.
 
 If SDK refresh reports `Invalid target specified`, verify that the user's
 `~/.scratchbox2` registry is visible inside the SDK. Administrative wrappers mount
